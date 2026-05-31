@@ -87,6 +87,13 @@
   let lastResourceKey = '';
   let stuckCount = 0;
 
+  // Capture sensitive fields from embed config immediately and remove them
+  // from the global object so other page scripts cannot access the API key.
+  const _capturedApiKey = (window.__TBH_EMBED_CONFIG__ && window.__TBH_EMBED_CONFIG__.zhipuApiKey) || '';
+  if (window.__TBH_EMBED_CONFIG__) {
+    delete window.__TBH_EMBED_CONFIG__.zhipuApiKey;
+  }
+
   function getEmbedConfig() {
     return window.__TBH_EMBED_CONFIG__ || {};
   }
@@ -124,7 +131,7 @@
     // 2) opener.postMessage（如果是 window.open 打开的，且仍可访问）
     try {
       if (window.opener && typeof window.opener.postMessage === 'function') {
-        window.opener.postMessage(payload, '*');
+        window.opener.postMessage(payload, window.location.origin);
       }
     } catch (_) {}
   }
@@ -308,7 +315,10 @@
     if (bc) bc.onmessage = (ev) => handleCmdMessage(ev && ev.data);
   } catch (_) {}
   try {
-    window.addEventListener('message', (ev) => handleCmdMessage(ev && ev.data));
+    window.addEventListener('message', (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      handleCmdMessage(ev && ev.data);
+    });
   } catch (_) {}
 
   // ========================
@@ -958,7 +968,7 @@
       autoSubmitThreshold: Number(cfg.postTestAutoSubmitThreshold) || 0.7,
       model: cfg.postTestModel || 'glm-4-flash',
       apiBaseUrl: cfg.postTestApiBaseUrl || 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
-      apiKey: cfg.zhipuApiKey || '',
+      apiKey: _capturedApiKey,
       apiTimeoutMs: Number(cfg.postTestApiTimeoutMs) || 15000,
     };
   }
