@@ -161,6 +161,19 @@ node scripts/agent-entry.js 确认
 node scripts/agent-entry.js 取消
 ```
 
+播放控制（在课程播放过程中使用）：
+
+```bash
+# 暂停自动播放
+node scripts/agent-entry.js 暂停
+
+# 恢复已暂停的自动播放
+node scripts/agent-entry.js 继续播放
+
+# 跳过当前资源，切换到下一未完成资源
+node scripts/agent-entry.js 跳过
+```
+
 查看最近一次运行状态摘要：
 
 ```bash
@@ -225,6 +238,29 @@ decision 文件内容（两选一）：
 当 `window.__TBH_HELPER__.getState().postTestConfirm.waiting === true`：
 - 用户确认提交：`window.__TBH_HELPER__.approvePostTestSubmit()`
 - 用户取消：`window.__TBH_HELPER__.rejectPostTestSubmit()`
+
+### 4) 播放控制（暂停 / 恢复 / 跳过）
+
+在课程播放页的浏览器控制台（或通过 BroadcastChannel / postMessage 远程调用）：
+
+```javascript
+// 暂停自动播放（视频暂停，倍速强制器停止，但学习流程保持挂起）
+window.__TBH_HELPER__.pause()
+
+// 恢复已暂停的自动播放
+window.__TBH_HELPER__.resume()
+
+// 跳过当前资源，切换到下一未完成资源
+window.__TBH_HELPER__.skip()
+
+// 通过 BroadcastChannel 远程调用（跨窗口）
+const bc = new BroadcastChannel('TBH_CHANNEL_V1');
+bc.postMessage({ type: 'TBH_CMD', action: 'pause' });   // 暂停
+bc.postMessage({ type: 'TBH_CMD', action: 'resume' });  // 恢复
+bc.postMessage({ type: 'TBH_CMD', action: 'skip' });    // 跳过
+```
+
+当前状态可通过 `window.__TBH_HELPER__.getState().isPaused` 读取。
 
 ### 运行中我需要注意什么？
 
