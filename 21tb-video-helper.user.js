@@ -104,16 +104,28 @@
     bc = null;
   }
 
+  let lastCmdAt = 0;
+  const CMD_DEBOUNCE_MS = 500;
   function handleCmdMessage(payload) {
     try {
       if (!payload || payload.type !== 'TBH_CMD') return;
+      const now = Date.now();
+      if (now - lastCmdAt < CMD_DEBOUNCE_MS) {
+        console.warn('[TBH] command debounced:', payload.action);
+        return;
+      }
+      lastCmdAt = now;
       const action = String(payload.action || '').toLowerCase();
+      addLog(`收到远程命令: ${action}`, 'info');
       if (action === 'confirm_posttest') confirmPostTestSubmit('confirm');
-      if (action === 'cancel_posttest') confirmPostTestSubmit('cancel');
-      if (action === 'start') startAutoPlay();
-      if (action === 'stop') stopAutoPlay('cmd');
+      else if (action === 'cancel_posttest') confirmPostTestSubmit('cancel');
+      else if (action === 'start') startAutoPlay();
+      else if (action === 'stop') stopAutoPlay('cmd');
+      else { addLog(`未知远程命令: ${action}`, 'warn'); }
       broadcastState('cmd:' + action);
-    } catch (_) {}
+    } catch (e) {
+      console.error('[TBH] handleCmdMessage error:', e);
+    }
   }
 
   function safePostMessage(payload) {
@@ -237,13 +249,17 @@
     try {
       if (!window.__TBH_HELPER__ || !window.__TBH_HELPER__.getState) return;
       const st = window.__TBH_HELPER__.getState();
-      safePostMessage({
-        type: 'TBH_STATE',
-        reason: reason || 'tick',
-        at: new Date().toISOString(),
-        url: location.href,
-        state: st,
-      });
+      try {
+        safePostMessage({
+          type: 'TBH_STATE',
+          reason: reason || 'tick',
+          at: new Date().toISOString(),
+          url: location.href,
+          state: st,
+        });
+      } catch (postErr) {
+        console.warn('[TBH] broadcastState postMessage failed:', postErr.message);
+      }
       // 同时更新徽标，便于肉眼确认“已注入且在跑”
       const p = st.progress || {};
       const lines = [
@@ -254,7 +270,9 @@
         st.postTestConfirm && st.postTestConfirm.waiting ? '课后测试：等待确认' : '',
       ].filter(Boolean).join('\n');
       updateInjectedBadge(lines);
-    } catch (_) {}
+    } catch (e) {
+      console.warn('[TBH] broadcastState error:', e.message);
+    }
   }
 
   function applyEmbeddedDefaults() {
@@ -768,7 +786,12 @@
       return false;
     }
 
-    btn.click();
+    try {
+      btn.click();
+    } catch (e) {
+      addLog(`⚠️ 点击 Next 按钮异常: ${e.message}`, 'error');
+      return false;
+    }
     addLog('👉 已点击 Next 按钮', 'success');
 
     // 等待按钮消失或视频重新开始（最多 20 秒）
@@ -798,29 +821,46 @@
   // 在播放器晚加载/异步挂载时，持续尝试设置倍速并触发播放
   let speedEnforcerTimer = null;
   let lastPlayAttemptAt = 0;
+  let consecutivePlayFailures = 0;
+  const MAX_PLAY_FAILURES = 10;
   function startSpeedEnforcer() {
     if (speedEnforcerTimer) return;
+    consecutivePlayFailures = 0;
     speedEnforcerTimer = setInterval(() => {
       try {
         applySpeed();
         const video = document.querySelector('video');
-        // 重要：不要每秒都调用 play()，否则 AliPlayer 会疯狂刷屏 "do play successfully"
-        // 仅在 paused 且未 ended 时，做节流尝试（默认 5 秒一次）。
         if (video && video.paused && !video.ended) {
           const now = Date.now();
           if (now - lastPlayAttemptAt >= 5000) {
             lastPlayAttemptAt = now;
             const p = video.play();
-            if (p && typeof p.catch === 'function') p.catch(() => {});
+            if (p && typeof p.catch === 'function') {
+              p.then(() => { consecutivePlayFailures = 0; }).catch((err) => {
+                consecutivePlayFailures++;
+                if (consecutivePlayFailures <= 3 || consecutivePlayFailures === MAX_PLAY_FAILURES) {
+                  addLog(`⚠️ video.play() 失败(${consecutivePlayFailures}/${MAX_PLAY_FAILURES}): ${err.message}`, 'warn');
+                }
+                if (consecutivePlayFailures >= MAX_PLAY_FAILURES) {
+                  addLog('⛔ video.play() 连续失败过多，停止自动播放尝试（可能需要用户交互）', 'error');
+                  stopSpeedEnforcer();
+                }
+              });
+            }
           }
+        } else if (video && !video.paused) {
+          consecutivePlayFailures = 0;
         }
-      } catch (e) {}
+      } catch (e) {
+        console.error('[TBH] speedEnforcer error:', e);
+      }
     }, 1000);
   }
   function stopSpeedEnforcer() {
-    try { if (speedEnforcerTimer) clearInterval(speedEnforcerTimer); } catch {}
+    try { if (speedEnforcerTimer) clearInterval(speedEnforcerTimer); } catch (e) { /* noop */ }
     speedEnforcerTimer = null;
     lastPlayAttemptAt = 0;
+    consecutivePlayFailures = 0;
   }
 
   async function waitForResourcesReady(maxWaitMs = 120000) {
@@ -889,12 +929,18 @@
   }
 
   function getCurrentResourceIndex(comp, resources) {
-    const curIndex = comp.$data.curIndex;
-    if (!curIndex || curIndex.length < 2) return -1;
-    const chIdx = curIndex[0];
-    const secIdx = curIndex[1];
-    for (let i = 0; i < resources.length; i++) {
-      if (resources[i].chapterIdx === chIdx && resources[i].sectionIdx === secIdx) return i;
+    try {
+      const data = comp && comp.$data;
+      if (!data) return -1;
+      const curIndex = data.curIndex;
+      if (!curIndex || curIndex.length < 2) return -1;
+      const chIdx = curIndex[0];
+      const secIdx = curIndex[1];
+      for (let i = 0; i < resources.length; i++) {
+        if (resources[i].chapterIdx === chIdx && resources[i].sectionIdx === secIdx) return i;
+      }
+    } catch (e) {
+      addLog(`⚠️ getCurrentResourceIndex 异常: ${e.message}`, 'warn');
     }
     return -1;
   }
@@ -944,7 +990,7 @@
       nextEl.click();
       return true;
     }
-    addLog('所有切换策略均失败', 'error');
+    addLog(`所有切换策略均失败 (chapter=${chapterIdx}, section=${sectionIdx})`, 'error');
     return false;
   }
 
@@ -1538,25 +1584,16 @@
         await handlePostTest();
         return;
       }
-      const comp = getCoursePlayComponent();
-      if (!comp) {
-        // 严格模式：先等待组件/资源加载，不直接进入“仅评估/测试模式”（避免 0/0 误判）
-        const ready = await waitForResourcesReady();
-        if (!ready) {
-          addLog('课程组件长期未就绪，切换到评估/测试监听模式', 'warn');
-          await waitAndHandleEvaluationOnlyMode();
-          return;
-        }
-      }
-      const ready2 = await waitForResourcesReady();
-      if (!ready2) {
-        addLog('课程资源长期为 0/0，切换到评估/测试监听模式', 'warn');
+      // 严格模式：等待课程组件和资源列表就绪（最多 120s），避免 0/0 误判
+      const ready = await waitForResourcesReady();
+      if (!ready) {
+        addLog('课程组件/资源长期未就绪，切换到评估/测试监听模式', 'warn');
         await waitAndHandleEvaluationOnlyMode();
         return;
       }
 
-      const resources = ready2.resources;
-      const comp2 = ready2.comp;
+      const resources = ready.resources;
+      const comp2 = ready.comp;
       addLog(`课程共 ${resources.length} 个资源`, 'info');
       const finished = resources.filter(r => r.finish).length;
       const unfinished = resources.length - finished;
@@ -1623,8 +1660,12 @@
       }
       await playLoop(comp2, resources);
     } catch (e) {
+      const errDetail = e && e.stack ? e.stack.split('\n').slice(0, 5).join('\n') : e.message;
       addLog(`发生异常: ${e.message}`, 'error');
       console.error('[时光易学助手]', e);
+      lastAction = 'startAutoPlay_exception';
+      lastActionAt = new Date().toISOString();
+      lastActionDetail = { error: errDetail };
     }
     stopAutoPlay('startAutoPlay_end');
   }
@@ -1849,12 +1890,19 @@
           if (ended) {
             // 等待 next 按钮真正出现（你确认“播完才出现”，但可能会有短延迟）
             await waitForNextButtonEl(12000);
+            // 重新获取组件，避免使用循环开头的过时引用
+            const latestComp = getCoursePlayComponent() || freshComp;
+            const latestData = getCourseData(latestComp) || freshData;
+            const latestResources = getAllResources(latestData);
+            const latestIdx = getCurrentResourceIndex(latestComp, latestResources);
             const ok = await handleAdvanceByNextButton('stuck_ended');
             if (!ok) {
-              const next = findNextUnfinished(freshResources, curIdx);
+              const effectiveIdx = latestIdx >= 0 ? latestIdx : curIdx;
+              const effectiveResources = latestResources.length > 0 ? latestResources : freshResources;
+              const next = findNextUnfinished(effectiveResources, effectiveIdx);
               if (next) {
                 addLog('未找到按钮，改用组件切换下一节', 'warn');
-                switchToSection(freshComp, next.chapterIdx, next.sectionIdx);
+                switchToSection(latestComp, next.chapterIdx, next.sectionIdx);
               } else {
                 addLog('未找到下一未完成片段，刷新页面同步状态', 'warn');
                 window.location.reload();
@@ -1864,6 +1912,23 @@
             stuckCount = 0;
             await sleep(CONFIG.NEXT_WAIT_MS);
             continue;
+          }
+          // 视频未结束但卡死：尝试强制播放或跳至末尾
+          addLog(`⚠️ 视频未 ended 但卡死 ${stuckCount} 次，尝试强制恢复...`, 'warn');
+          const stuckVideo = document.querySelector('video');
+          if (stuckVideo && stuckVideo.paused) {
+            const p = stuckVideo.play();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+            addLog('尝试强制 play() 恢复播放', 'info');
+          } else if (stuckVideo && stuckVideo.duration > 0 && isFinite(stuckVideo.duration)) {
+            stuckVideo.currentTime = stuckVideo.duration - 0.1;
+            addLog('视频正在播放但无进展，跳至末尾触发 ended', 'warn');
+          }
+          if (stuckCount >= CONFIG.STUCK_MAX * 2) {
+            addLog('⚠️ 卡死次数过多，刷新页面', 'error');
+            stuckCount = 0;
+            window.location.reload();
+            return;
           }
         }
         await sleep(3000);
@@ -1902,7 +1967,13 @@
         const video = document.querySelector('video');
         if (video && video.ended) { addLog('视频已结束，等待平台显示按钮...', 'info'); }
       }, 1000);
-      setTimeout(() => done(false), 30 * 60 * 1000);
+      // 30 分钟超时后记录日志
+      setTimeout(() => {
+        if (!resolved) {
+          addLog('⚠️ waitForNextButton 超时（30 分钟），未检测到任何按钮/测试/评估', 'error');
+        }
+        done(false);
+      }, 30 * 60 * 1000);
     });
   }
 
