@@ -112,7 +112,7 @@ function parseArgs() {
 选项:
   -e, --enterprise <id>    企业ID
   -u, --user <username>    用户名
-  -p, --pass <password>    密码
+  -p, --pass <password>    密码（安全提示：建议使用 .env 文件代替命令行传递密码）
   -c, --course <name>      登录后直接打开指定课程（可重复传入）
   -a, --auto               一键全自动模式（登录后自动进入第一个未完成课程）
   --auto-advance           完成当前课程后自动推进下一门未完成课程
@@ -1605,6 +1605,10 @@ async function main() {
   let username = opts.user || process.env.TB_USER || '';
   let password = opts.pass || process.env.TB_PASS || '';
 
+  if (opts.pass) {
+    console.error('\x1b[33m[安全警告] 通过命令行传递密码会暴露在进程列表中，建议将 TB_PASS 写入 .env 文件。\x1b[0m');
+  }
+
   // 初始化结构化上报器
   const logsDir = opts.progressLogsDir || path.join(__dirname, '..', 'runtime-logs');
   reporter = createRunReporter({
@@ -1697,7 +1701,7 @@ async function main() {
     // 步骤1：登录
     reporter.updateState({ phase: 'login' });
     await login(page, enterprise, username, password);
-    reporter.emit('login_success', { enterprise, user: username });
+    reporter.emit('login_success', {});
 
     // 步骤2：导航到 My Courses
     reporter.updateState({ phase: 'navigation' });
