@@ -4,7 +4,7 @@
  *
  * 目标：
  * - 让“下载即用”的 Skill 在其他电脑上也能通过一条短命令被 Agent 调用
- * - 统一：学习/继续/全部/确认/取消/状态
+ * - 统一：学习/继续/全部/确认/取消/暂停/继续播放/跳过/状态
  *
  * 典型用法：
  *   node scripts/agent-entry.js 学习 "阳明心学——实践的哲学" --headful
@@ -12,11 +12,15 @@
  *   node scripts/agent-entry.js 全部 --headless
  *   node scripts/agent-entry.js 确认
  *   node scripts/agent-entry.js 取消
+ *   node scripts/agent-entry.js 暂停
+ *   node scripts/agent-entry.js 继续播放
+ *   node scripts/agent-entry.js 跳过
  *   node scripts/agent-entry.js 状态
  *
  * 说明：
  * - 课程学习由 21tb-login-crawler.js 完成
  * - 课后测试确认由 decision 文件驱动：本脚本负责写 decision 文件
+ * - 暂停/继续播放/跳过 由 remote_command.json 文件驱动：本脚本写入，crawler 轮询读取
  */
 const fs = require('fs');
 const path = require('path');
@@ -46,6 +50,9 @@ function printHelp() {
   全部             学完全部未完成课程（自动推进）
   确认             确认提交“最近一次”课后测试
   取消             取消提交“最近一次”课后测试
+  暂停             暂停正在进行的自动播放
+  继续播放         恢复已暂停的自动播放
+  跳过             跳过当前资源，切换到下一未完成资源
   状态             输出最近一次运行状态摘要
 
 常用选项（仅对 学习/继续/全部 生效）：
@@ -166,6 +173,25 @@ function writeDecision({ logsDir, action, decisionPath }) {
   }
 }
 
+function writeRemoteCommand({ logsDir, action }) {
+  const act = String(action || '').toLowerCase();
+  const validActions = ['pause', 'resume', 'skip'];
+  if (!validActions.includes(act)) {
+    console.error(`remote command action 仅支持 ${validActions.join('/')}`);
+    process.exitCode = 2;
+    return;
+  }
+
+  const cmdPath = path.join(logsDir, 'remote_command.json');
+  try {
+    fs.writeFileSync(cmdPath, JSON.stringify({ action: act, timestamp: new Date().toISOString() }, null, 2), 'utf-8');
+    console.log(`已写入远程命令文件：${cmdPath}（action=${act}）`);
+  } catch (e) {
+    console.error(`写入远程命令文件失败：${e.message}`);
+    process.exitCode = 2;
+  }
+}
+
 function printLatestState(logsDir) {
   const states = listFilesByMtime(logsDir, /\.state\.json$/);
   if (!states[0]) {
@@ -243,6 +269,18 @@ function main() {
   }
   if (opts.action === '取消') {
     writeDecision({ logsDir, action: 'cancel' });
+    return;
+  }
+  if (opts.action === '暂停') {
+    writeRemoteCommand({ logsDir, action: 'pause' });
+    return;
+  }
+  if (opts.action === '继续播放' || opts.action === '恢复') {
+    writeRemoteCommand({ logsDir, action: 'resume' });
+    return;
+  }
+  if (opts.action === '跳过') {
+    writeRemoteCommand({ logsDir, action: 'skip' });
     return;
   }
   if (opts.action === '状态') {

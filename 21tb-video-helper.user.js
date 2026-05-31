@@ -45,6 +45,7 @@
   // 全局状态
   // ========================
   let isRunning = false;
+  let isPaused = false;
   let currentSpeed = CONFIG.DEFAULT_SPEED;
   let uiInjected = false;
   let autoStartTriggered = false;
@@ -112,6 +113,9 @@
       if (action === 'cancel_posttest') confirmPostTestSubmit('cancel');
       if (action === 'start') startAutoPlay();
       if (action === 'stop') stopAutoPlay('cmd');
+      if (action === 'pause') pauseAutoPlay();
+      if (action === 'resume') resumeAutoPlay();
+      if (action === 'skip') skipCurrentResource();
       broadcastState('cmd:' + action);
     } catch (_) {}
   }
@@ -166,14 +170,18 @@
 
   function syncHelperApi() {
     window.__TBH_HELPER__ = {
-      version: '2.3.7',
+      version: '2.4.0',
       start: startAutoPlay,
       stop: (reason) => stopAutoPlay(reason || 'api'),
+      pause: pauseAutoPlay,
+      resume: resumeAutoPlay,
+      skip: skipCurrentResource,
       approvePostTestSubmit: () => confirmPostTestSubmit('confirm'),
       rejectPostTestSubmit: () => confirmPostTestSubmit('cancel'),
       _debug: () => buildDebugSnapshot(),
       getState: () => ({
         isRunning,
+        isPaused,
         currentSpeed,
         uiInjected,
         autoStartTriggered,
@@ -248,7 +256,7 @@
       const p = st.progress || {};
       const lines = [
         'TBH 已注入',
-        `状态：${st.isRunning ? '运行中' : '待命'}`,
+        `状态：${st.isRunning ? (st.isPaused ? '已暂停' : '运行中') : '待命'}`,
         `进度：${Number(p.finishedResources || 0)}/${Number(p.totalResources || 0)}`,
         p.currentResourceName ? `当前：${p.currentResourceName}` : '',
         st.postTestConfirm && st.postTestConfirm.waiting ? '课后测试：等待确认' : '',
@@ -802,6 +810,7 @@
     if (speedEnforcerTimer) return;
     speedEnforcerTimer = setInterval(() => {
       try {
+        if (isPaused) return;
         applySpeed();
         const video = document.querySelector('video');
         // 重要：不要每秒都调用 play()，否则 AliPlayer 会疯狂刷屏 "do play successfully"
@@ -1524,9 +1533,84 @@
     return false;
   }
 
+  function pauseAutoPlay() {
+    if (!isRunning || isPaused) return;
+    isPaused = true;
+    stopSpeedEnforcer();
+    const video = document.querySelector('video');
+    if (video && !video.paused && !video.ended) {
+      try { video.pause(); } catch (_) {}
+    }
+    syncHelperApi();
+    broadcastState('paused');
+    addLog('⏸ 已暂停自动播放', 'warn');
+    const dot = document.getElementById('tbhDot');
+    if (dot) { dot.className = 'dot stopped'; }
+  }
+
+  function resumeAutoPlay() {
+    if (!isRunning || !isPaused) return;
+    isPaused = false;
+    startSpeedEnforcer();
+    const video = document.querySelector('video');
+    if (video && video.paused && !video.ended) {
+      applySpeed();
+      const p = video.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+    syncHelperApi();
+    broadcastState('resumed');
+    addLog('▶ 已恢复自动播放', 'success');
+    const dot = document.getElementById('tbhDot');
+    if (dot) { dot.className = 'dot active'; }
+  }
+
+  function skipCurrentResource() {
+    if (!isRunning) return;
+    // If paused, auto-resume before skipping
+    if (isPaused) resumeAutoPlay();
+    try {
+      const comp = getCoursePlayComponent();
+      if (!comp) { addLog('⚠️ 跳过失败：无法获取课程组件', 'warn'); return; }
+      const data = getCourseData(comp);
+      if (!data) { addLog('⚠️ 跳过失败：无法获取课程数据', 'warn'); return; }
+      const resources = getAllResources(data);
+      const curIdx = getCurrentResourceIndex(comp, resources);
+      if (curIdx < 0) { addLog('⚠️ 跳过失败：无法定位当前播放位置', 'warn'); return; }
+      const next = findNextUnfinished(resources, curIdx);
+      if (!next) {
+        // No more unfinished — try next in sequence regardless of finish status
+        if (curIdx + 1 < resources.length) {
+          const nextRes = resources[curIdx + 1];
+          switchToSection(comp, nextRes.chapterIdx, nextRes.sectionIdx);
+          playProgress.currentResourceName = nextRes.resourceName;
+          playProgress.currentChapterIdx = nextRes.chapterIdx;
+          playProgress.currentSectionIdx = nextRes.sectionIdx;
+          playProgress.lastActivityAt = new Date().toISOString();
+          syncHelperApi();
+          addLog(`⏭ 已跳到下一资源: ${nextRes.resourceName}`, 'success');
+        } else {
+          addLog('⏭ 已是最后一个资源，无法继续跳过', 'warn');
+        }
+        return;
+      }
+      switchToSection(comp, next.chapterIdx, next.sectionIdx);
+      playProgress.currentResourceName = next.resourceName;
+      playProgress.currentChapterIdx = next.chapterIdx;
+      playProgress.currentSectionIdx = next.sectionIdx;
+      playProgress.lastActivityAt = new Date().toISOString();
+      stuckCount = 0;
+      syncHelperApi();
+      addLog(`⏭ 已跳到下一未完成资源: ${next.resourceName}`, 'success');
+    } catch (e) {
+      addLog(`⚠️ 跳过时发生异常: ${e.message}`, 'error');
+    }
+  }
+
   async function startAutoPlay() {
     if (isRunning) return;
     isRunning = true;
+    isPaused = false;
     playProgress.startedAt = new Date().toISOString();
     playProgress.lastActivityAt = new Date().toISOString();
     updateUI(true);
@@ -1695,6 +1779,7 @@
     } catch (_) {}
 
     isRunning = false;
+    isPaused = false;
     stopSpeedEnforcer();
     if (postTestConfirmState.waiting) {
       confirmPostTestSubmit('cancel');
@@ -1706,6 +1791,10 @@
 
   async function playLoop(comp, resources) {
     while (isRunning) {
+      // Wait while paused
+      while (isPaused && isRunning) { await sleep(500); }
+      if (!isRunning) break;
+
       if (isPostTestPage()) {
         addLog('🧠 检测到课后测试页面，进入自动答题流程...', 'success');
         const postTestOk = await handlePostTest();

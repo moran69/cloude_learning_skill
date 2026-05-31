@@ -1346,7 +1346,50 @@ async function waitForCourseCompletion(page, course, options = {}) {
     log('⚠️ 等待课后测试确认超时，将继续轮询课程状态（可稍后补充决策文件）', 'warn');
   };
 
+  // Remote command file: allows external processes (e.g. agent-entry.js) to send
+  // pause/resume/skip commands to the running helper inside the browser page.
+  const getCommandFilePath = () => {
+    const dir = getRuntimeLogsDir();
+    return path.join(dir, 'remote_command.json');
+  };
+
+  const pollAndApplyRemoteCommand = async () => {
+    try {
+      const cmdPath = getCommandFilePath();
+      if (!fs.existsSync(cmdPath)) return;
+      const raw = fs.readFileSync(cmdPath, 'utf-8');
+      fs.unlinkSync(cmdPath);
+      const cmd = JSON.parse(raw || '{}');
+      const action = String(cmd.action || '').toLowerCase();
+      const validActions = ['pause', 'resume', 'skip'];
+      if (!validActions.includes(action)) {
+        log(`⚠️ 远程命令 action 无效（需 pause/resume/skip）：${action}`, 'warn');
+        return;
+      }
+      const applied = await page
+        .evaluate((act) => {
+          if (!window.__TBH_HELPER__) return false;
+          if (act === 'pause' && typeof window.__TBH_HELPER__.pause === 'function') { window.__TBH_HELPER__.pause(); return true; }
+          if (act === 'resume' && typeof window.__TBH_HELPER__.resume === 'function') { window.__TBH_HELPER__.resume(); return true; }
+          if (act === 'skip' && typeof window.__TBH_HELPER__.skip === 'function') { window.__TBH_HELPER__.skip(); return true; }
+          return false;
+        }, action)
+        .catch(() => false);
+      if (applied) {
+        log(`✅ 已执行远程命令：${action}`, 'success');
+        if (reporter) reporter.emit('remote_command', { action, courseTitle: course.title, courseId: course.id });
+      } else {
+        log(`⚠️ 远程命令 ${action} 未被页面处理（helper 可能未就绪）`, 'warn');
+      }
+    } catch (e) {
+      // Ignore transient read/parse errors
+    }
+  };
+
   for (let i = 0; i < maxPolls; i++) {
+    // Check for remote commands (pause/resume/skip) each poll cycle
+    await pollAndApplyRemoteCommand();
+
     const state = await getEmbeddedPlayerState(page).catch(() => null);
 
     // 评估页兜底（不作为完成条件）
